@@ -17,10 +17,25 @@ algorithmic identity (decentralised critic on local obs).
 
 References:
     Yu, C. et al. (2022) "The Surprising Effectiveness of PPO in
-        Cooperative Multi-Agent Games." NeurIPS. Section 4.3 of that
-        paper describes the IPPO implementation we follow here:
+        Cooperative Multi-Agent Games." NeurIPS. Sections 3.2 and 3.3
+        of that paper describe the IPPO implementation we follow here:
         parameter-shared actor and critic, decentralised critic on
         local observations.
+
+Two modes (resubmission, reviewer 1, point 2). scripts/train.py selects
+the mode from the configuration key algorithm.ippo_mode.
+
+    "corrected" (default): the critic optimiser uses lr_critic, as in
+        MAPPO, and the rollout buffer stores the critic value of every
+        worker. IPPO then differs from MAPPO only in the critic input.
+
+    "released": the behaviour of the code before this correction. The
+        critic optimiser uses the actor learning rate. The buffer stores
+        the critic value of worker 0 for all workers, because
+        store_transition() goes through RolloutBuffer.store(), which
+        keeps the "values" argument of the first of its N calls per
+        timestep. That value enters the advantage of every worker and
+        the return target of the critic (ret = adv + value).
 """
 from __future__ import annotations
 
@@ -55,7 +70,16 @@ class IPPO:
                  entropy_coeff=0.01, max_grad_norm=0.5,
                  n_epochs=10, batch_size=256,
                  hidden_dim=64, critic_hidden_dim=128,
-                 device="cpu"):
+                 device="cpu", lr_critic=None, value_store="per_worker"):
+        """lr is the actor learning rate. lr_critic is the critic learning
+        rate; None means that the critic uses lr (released behaviour).
+        value_store selects how store_timestep() fills the buffer:
+        "per_worker" (corrected) or "first_worker" (released)."""
+        if value_store not in ("per_worker", "first_worker"):
+            raise ValueError(f"IPPO: unknown value_store '{value_store}'")
+        self.value_store = value_store
+        self.lr_actor = float(lr)
+        self.lr_critic = float(lr if lr_critic is None else lr_critic)
         self.device = torch.device(device)
         self.n_agents = n_agents
         self.gamma = gamma
@@ -69,8 +93,8 @@ class IPPO:
         # Single shared actor and single shared critic (local-obs critic).
         self.actor = ActorNetwork(obs_dim, n_actions, hidden_dim).to(self.device)
         self.critic = CriticNetwork(obs_dim, critic_hidden_dim).to(self.device)
-        self.actor_optim = optim.Adam(self.actor.parameters(), lr=lr)
-        self.critic_optim = optim.Adam(self.critic.parameters(), lr=lr)
+        self.actor_optim = optim.Adam(self.actor.parameters(), lr=self.lr_actor)
+        self.critic_optim = optim.Adam(self.critic.parameters(), lr=self.lr_critic)
 
         # One multi-agent rollout buffer (same class as MAPPO) so GAE is
         # computed per-agent but the update sees a flattened batch.
@@ -193,11 +217,48 @@ class IPPO:
         if "critic_optim" in ckpt:
             self.critic_optim.load_state_dict(ckpt["critic_optim"])
 
-    # Legacy transition-store API kept for backward compat with any test
-    # that calls store_transition(i, obs, action, log_prob, reward, done).
-    # Delegates to buffer.store_step with a per-agent value computed on
-    # the shared critic. Prefer get_actions() returning a values dict and
-    # calling buffer.store_step directly in new code.
+    def store_timestep(self, obs, actions, log_probs, rewards, terms, values):
+        """Store one timestep of all workers. Called by scripts/train.py.
+
+        obs, actions, log_probs, rewards, terms: dicts keyed by agent id,
+        as in the training loop. values: the dict {agent_id: V(o_i)} that
+        get_actions() returned for this timestep.
+
+        "per_worker" (corrected): the values dict goes to the buffer, in
+        the same way as in the MAPPO branch of train.py. RolloutBuffer.store()
+        keeps the "values" argument of its first call per timestep, and
+        here that argument is the whole dict, so every worker keeps its
+        own value. The buffer's global_state slot is not used by IPPO.
+
+        "first_worker" (released): the same calls as before the
+        correction, through store_transition().
+        """
+        if self.value_store == "per_worker":
+            for agent_id in sorted(actions.keys()):
+                self.buffer.store(
+                    obs=obs[agent_id], global_state=obs[agent_id],
+                    action=actions[agent_id],
+                    log_prob=log_probs.get(agent_id, 0.0),
+                    reward=rewards[agent_id],
+                    done=float(terms[agent_id]),
+                    values=values,
+                )
+        else:
+            for agent_id in sorted(actions.keys()):
+                idx = int(agent_id.split("_")[1])
+                self.store_transition(
+                    agent_idx=idx,
+                    obs=obs[agent_id],
+                    action=actions[agent_id],
+                    log_prob=log_probs.get(agent_id, 0.0),
+                    reward=rewards[agent_id],
+                    done=float(terms[agent_id]),
+                )
+
+    # Legacy transition-store API, used only in the "released" mode
+    # (value_store == "first_worker"). It computes a per-agent value, but
+    # RolloutBuffer.store() keeps only the value of its first call per
+    # timestep (worker 0) and writes it for all workers.
     def store_transition(self, agent_idx, obs, action, log_prob, reward, done):
         # PS-IPPO is called once per agent per timestep by train.py's
         # per-agent loop. RolloutBuffer.store_step() expects ALL agents'

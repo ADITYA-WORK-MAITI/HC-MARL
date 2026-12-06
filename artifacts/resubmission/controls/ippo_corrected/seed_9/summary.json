@@ -1,0 +1,12 @@
+{
+  "method": "ippo",
+  "seed": 9,
+  "total_episodes": 4167,
+  "total_steps": 2000160,
+  "best_reward": -6063.244629889445,
+  "wall_time_seconds": 1971.5003490447998,
+  "wall_time_hours": 0.5476389858457777,
+  "budget_tripped": false,
+  "budget_cap": 0.0,
+  "spent_estimate": null
+}

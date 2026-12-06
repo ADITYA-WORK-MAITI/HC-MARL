@@ -14,5 +14,5 @@ authors:
   - given-names: "Arshpreet"
     family-names: "Kaur"
     affiliation: "Department of Computer Science and Engineering, Manipal University Jaipur, Jaipur, India"
-abstract: "Code accompanying the paper 'Fatigue-Aware Cooperative Multi-Agent Reinforcement Learning on a Simulated Warehouse Benchmark: An Empirical Audit of Four Modular Components'."
+abstract: "Code accompanying the paper 'Fatigue-Aware Multi-Agent Reinforcement Learning in a Simulated Warehouse: An Empirical Audit of Four Modular Components'."
 license: MIT

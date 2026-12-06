@@ -219,7 +219,8 @@ class MAPPOLagrangian:
                  gamma=0.99, gae_lambda=0.95, clip_eps=0.2,
                  entropy_coeff=0.01, max_grad_norm=0.5,
                  n_epochs=10, batch_size=256,
-                 cost_limit=0.1, lambda_init=0.5, device="cpu"):
+                 cost_limit=0.1, lambda_init=0.5, device="cpu",
+                 pid_mode="reference", pid_signal="dense"):
         self.device = torch.device(device)
         self.n_agents = n_agents
         self.gamma = gamma
@@ -241,8 +242,25 @@ class MAPPOLagrangian:
         self.cost_critic_optim = optim.Adam(self.cost_critic.parameters(), lr=lr_critic)
         self.lambda_optim = optim.Adam([self.log_lambda], lr=lr_lambda)
         # C-10.B: PID Lagrangian state (Stooke et al. 2020)
+        if pid_mode not in ("reference", "legacy"):
+            raise ValueError(f"pid_mode must be 'reference' or 'legacy', got {pid_mode!r}")
+        # "reference": Algorithm 2 of Stooke et al. (2020), with the objective
+        #   rescaled by 1/(1+lambda) as in their Algorithm 1 (corrected for the
+        #   IEEE Access resubmission).
+        # "legacy": the update of the released EXP1 runs (integral not
+        #   projected, signed derivative, no rescaling).
+        self.pid_mode = pid_mode
+        # Cost signal J_C of the controller in "reference" mode:
+        #   "dense"      = the dense cost that the cost critic learns (one cost
+        #                  for the policy update and for the controller)
+        #   "violations" = number of violations per step, as in the released
+        #                  runs but without the moving average
+        if pid_signal not in ("dense", "violations"):
+            raise ValueError(f"pid_signal must be 'dense' or 'violations', got {pid_signal!r}")
+        self.pid_signal = pid_signal
         self._pid_integral = 0.0
         self._pid_prev_error = 0.0
+        self._pid_prev_cost = 0.0
         self._pid_kp = 1.0
         self._pid_ki = 0.01
         self._pid_kd = 0.01
@@ -321,7 +339,6 @@ class MAPPOLagrangian:
         # C-10.A fix: Do NOT normalise cost advantages. Normalising cadv_t
         # to mean~0 decouples the primal update (lam * cadv) from the dual
         # update (raw mean_cost - cost_limit), breaking the Lagrangian.
-        # See Stooke et al. 2020 Section 5 for analysis of this footgun.
 
         lam = self.log_lambda.exp().detach()
 
@@ -337,7 +354,13 @@ class MAPPOLagrangian:
             cost_surr2 = torch.clamp(ratio, 1 - self.clip_eps, 1 + self.clip_eps) * cadv_t
             cost_loss = lam * torch.max(cost_surr1, cost_surr2).mean()
 
-            actor_loss = reward_loss + cost_loss - self.entropy_coeff * entropy.mean()
+            if self.pid_mode == "reference":
+                # Stooke et al. (2020), Algorithm 1: scale the penalised
+                # objective by 1/(1+lambda) so its size stays bounded as
+                # lambda grows.
+                actor_loss = (reward_loss + cost_loss) / (1.0 + lam) - self.entropy_coeff * entropy.mean()
+            else:
+                actor_loss = reward_loss + cost_loss - self.entropy_coeff * entropy.mean()
 
             self.actor_optim.zero_grad()
             actor_loss.backward()
@@ -369,23 +392,38 @@ class MAPPOLagrangian:
         }
 
     def update_lambda(self, mean_cost):
-        """PID Lagrangian update (Stooke et al. 2020, C-10.B).
+        """PID update of the Lagrange multiplier (Stooke et al. 2020).
 
-        Replaces raw gradient ascent with a PID controller on the cost
-        violation signal (mean_cost - cost_limit). This prevents the
-        oscillation and overshoot typical of primal-dual methods.
+        "reference" mode follows Algorithm 2, with J_C = `mean_cost`:
+            Delta = J_C - d
+            deriv = (J_C - J_C_prev)_+
+            I     = (I + Delta)_+
+            lam   = (K_P * Delta + K_I * I + K_D * deriv)_+
+        J_C is the cost of the last episode, not discounted, in the cost
+        signal that the cost critic learns (the dense cost), averaged over
+        the steps of the episode. The limit d = `cost_limit` is in the same
+        unit. train.py passes this value in "reference" mode.
+
+        "legacy" mode is the update of the released EXP1 runs. It differs in
+        three ways: the integral is not projected, the derivative keeps
+        negative changes, and train.py passes a moving average of the number
+        of violations per step.
         """
         error = mean_cost - self.cost_limit
-        self._pid_integral += error
-        derivative = error - self._pid_prev_error
+        if self.pid_mode == "reference":
+            derivative = max(0.0, mean_cost - self._pid_prev_cost)
+            self._pid_integral = max(0.0, self._pid_integral + error)
+            self._pid_prev_cost = mean_cost
+        else:
+            self._pid_integral += error
+            derivative = error - self._pid_prev_error
         self._pid_prev_error = error
 
-        # PID output determines lambda
         pid_output = (self._pid_kp * error
                       + self._pid_ki * self._pid_integral
                       + self._pid_kd * derivative)
 
-        # Set lambda directly from PID (softplus to keep positive)
+        # lambda = (PID output)_+ ; stored as log(lambda), floored at 1e-8
         new_lam = max(0.0, pid_output)
         with torch.no_grad():
             self.log_lambda.data = torch.tensor(
@@ -402,6 +440,9 @@ class MAPPOLagrangian:
             "critic_optim": self.critic_optim.state_dict(),
             "cost_critic_optim": self.cost_critic_optim.state_dict(),
             "lambda_optim": self.lambda_optim.state_dict(),
+            # PID controller state, so that a resumed run continues exactly.
+            "pid_state": {"integral": self._pid_integral, "prev_error": self._pid_prev_error,
+                          "prev_cost": self._pid_prev_cost, "mode": self.pid_mode},
         }, path)
 
     def load(self, path):
@@ -422,3 +463,8 @@ class MAPPOLagrangian:
             self.cost_critic_optim.load_state_dict(ckpt["cost_critic_optim"])
         if "lambda_optim" in ckpt:
             self.lambda_optim.load_state_dict(ckpt["lambda_optim"])
+        if "pid_state" in ckpt:
+            ps = ckpt["pid_state"]
+            self._pid_integral = float(ps["integral"])
+            self._pid_prev_error = float(ps["prev_error"])
+            self._pid_prev_cost = float(ps["prev_cost"])

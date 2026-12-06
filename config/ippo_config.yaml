@@ -53,6 +53,10 @@ algorithm:
   batch_size: 256
   hidden_dim: 64
   critic_hidden_dim: 128
+  # IPPO mode (see hcmarl/agents/ippo.py):
+  #   corrected = critic optimiser on lr_critic, per-worker critic values in the buffer
+  #   released  = behaviour before the correction (critic on lr_actor, value of worker 0 for all workers)
+  ippo_mode: corrected
 
 # Baseline: ECBF safety filter MUST be disabled.
 # train.py defaults ecbf_mode="on" unless this key is explicitly false.

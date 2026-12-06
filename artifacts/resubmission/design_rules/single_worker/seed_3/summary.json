@@ -1,0 +1,12 @@
+{
+  "method": "mappo",
+  "seed": 3,
+  "total_episodes": 4167,
+  "total_steps": 2000160,
+  "best_reward": -1010.5354789999928,
+  "wall_time_seconds": 781.0558178424835,
+  "wall_time_hours": 0.21695994940068986,
+  "budget_tripped": false,
+  "budget_cap": 0.0,
+  "spent_estimate": null
+}

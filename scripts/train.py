@@ -140,12 +140,20 @@ def create_agent(method, obs_dim, global_obs_dim, n_actions, n_agents, cfg, devi
             n_epochs=n_epochs, batch_size=batch_size, device=device,
         )
     elif method == "ippo":
+        # algorithm.ippo_mode: "corrected" (default) or "released".
+        # See hcmarl/agents/ippo.py for the two differences.
+        ippo_mode = str(algo.get("ippo_mode", "corrected"))
+        if ippo_mode not in ("corrected", "released"):
+            raise ValueError(f"algorithm.ippo_mode must be 'corrected' or 'released', got '{ippo_mode}'")
+        corrected = ippo_mode == "corrected"
         return IPPO(
             obs_dim=obs_dim, n_actions=n_actions, n_agents=n_agents,
             lr=lr_actor, gamma=gamma, gae_lambda=gae_lambda,
             clip_eps=clip_eps, entropy_coeff=entropy_coeff,
             max_grad_norm=max_grad_norm, n_epochs=n_epochs,
             batch_size=batch_size, hidden_dim=hidden_dim, device=device,
+            lr_critic=lr_critic if corrected else None,
+            value_store="per_worker" if corrected else "first_worker",
         )
     elif method == "mappo_lag":
         return MAPPOLagrangian(
@@ -157,6 +165,8 @@ def create_agent(method, obs_dim, global_obs_dim, n_actions, n_agents, cfg, devi
             entropy_coeff=entropy_coeff, max_grad_norm=max_grad_norm,
             n_epochs=n_epochs, batch_size=batch_size,
             cost_limit=algo.get("cost_limit", 0.1),
+            pid_mode=algo.get("pid_mode", "reference"),
+            pid_signal=algo.get("pid_signal", "dense"),
             lambda_init=algo.get("lambda_init", 0.5),
             device=device,
         )
@@ -195,6 +205,7 @@ def create_agent(method, obs_dim, global_obs_dim, n_actions, n_agents, cfg, devi
             rest_task_name="rest",
             safety_margin=float(shield_cfg.get("safety_margin", 0.05)),
             demand_threshold=float(shield_cfg.get("demand_threshold", 0.0)),
+            likelihood=str(shield_cfg.get("likelihood", "intended")),
             lr_actor=lr_actor, lr_critic=lr_critic,
             gamma=gamma, gae_lambda=gae_lambda, clip_eps=clip_eps,
             entropy_coeff=entropy_coeff, max_grad_norm=max_grad_norm,
@@ -557,6 +568,18 @@ def train(cfg, method, seed, device, resume_from=None, mmicrl_results=None, mmic
             print(f"Option X: MI={mi:.4f} >= {mi_thresh} -> n_types={n_types_effective}, "
                   f"assignments={worker_type_assignments}")
 
+    # Design rules of the paper (resubmission, reviewer 1, point 1).
+    # Without a "design_rules" section the environment is the released one.
+    #   reward_load:  "nominal" (released) or "delivered" (design rule 1)
+    #   blocked_rest: false (released) or true (design rule 2)
+    dr_cfg = cfg.get("design_rules", {}) or {}
+    reward_load = str(dr_cfg.get("reward_load", "nominal"))
+    blocked_rest = dr_cfg.get("blocked_rest", False)
+    if not isinstance(blocked_rest, bool):
+        raise ValueError(f"design_rules.blocked_rest must be true or false, got {blocked_rest!r}")
+    if reward_load != "nominal" or blocked_rest:
+        print(f"Design rules: reward_load={reward_load}, blocked_rest={blocked_rest}")
+
     # Environment
     env = WarehousePettingZoo(
         n_workers=n_workers, max_steps=max_steps,
@@ -567,6 +590,7 @@ def train(cfg, method, seed, device, resume_from=None, mmicrl_results=None, mmic
         ecbf_alpha1=ecbf_alpha1, ecbf_alpha2=ecbf_alpha2, ecbf_alpha3=ecbf_alpha3,
         n_types=n_types_effective,
         worker_type_assignments=worker_type_assignments,
+        reward_load=reward_load, blocked_rest=blocked_rest,
     )
     obs_dim = env.obs_dim
     global_obs_dim = env.global_obs_dim
@@ -591,6 +615,13 @@ def train(cfg, method, seed, device, resume_from=None, mmicrl_results=None, mmic
         wandb_project=cfg.get("logging", {}).get("project_name", "hcmarl"),
         run_name=wandb_run_name,
         config=cfg,
+        # MAPPO-Lag in "reference" mode: also log J_C, the cost the PID
+        # controller acts on. Other runs keep the released column set.
+        # Design rule 2: also log how many worker-steps of the episode the
+        # rule switched to rest.
+        extra_columns=((["controller_cost"]
+                        if getattr(agent, "pid_mode", None) == "reference" else [])
+                       + (["blocked_rest_steps"] if blocked_rest else [])) or None,
     )
 
     # Save config (with MMICRL results if available)
@@ -673,6 +704,8 @@ def train(cfg, method, seed, device, resume_from=None, mmicrl_results=None, mmic
         obs, _ = env.reset()
         episode_reward = 0.0
         episode_cost = 0.0
+        episode_dense_cost = 0.0  # sum over steps of the dense cost (mean over workers)
+        episode_blocked_rest = 0  # worker-steps that design rule 2 switched to rest
         episode_steps = 0
         tasks_per_worker = np.zeros(n_workers)
         peak_mf = 0.0
@@ -794,6 +827,7 @@ def train(cfg, method, seed, device, resume_from=None, mmicrl_results=None, mmic
                 task = info.get("task", "rest")
                 violations = info.get("violations", 0)
                 step_violations += violations
+                episode_blocked_rest += int(info.get("blocked_rest", 0))
                 if task != "rest":
                     tasks_per_worker[i] += 1
                 for m, mf in fatigue.items():
@@ -815,6 +849,7 @@ def train(cfg, method, seed, device, resume_from=None, mmicrl_results=None, mmic
 
             # Dense cost for Lagrangian: sum of per-agent costs from env
             step_cost = sum(infos[a].get("cost", 0.0) for a in sorted(infos.keys())) / max(1, n_workers)
+            episode_dense_cost += step_cost
 
             if is_hcmarl and hasattr(agent.mappo, 'buffer'):
                 # HCMARLAgent wraps MAPPO — store obs used to SELECT action
@@ -841,23 +876,21 @@ def train(cfg, method, seed, device, resume_from=None, mmicrl_results=None, mmic
                         cost_values=cost_value,
                     )
             elif is_ippo:
-                # IPPO: per-agent buffer storage
-                for agent_id in sorted(actions.keys()):
-                    idx = int(agent_id.split("_")[1])
-                    agent.store_transition(
-                        agent_idx=idx,
-                        obs=obs[agent_id],
-                        action=actions[agent_id],
-                        log_prob=log_probs.get(agent_id, 0.0),
-                        reward=rewards[agent_id],
-                        done=float(terms[agent_id]),
-                    )
+                # IPPO: the agent stores the timestep itself. In the
+                # corrected mode it keeps the per-worker critic values of
+                # get_actions() ("value" is the dict {agent_id: V(o_i)}).
+                # In the released mode it makes the same calls as before.
+                agent.store_timestep(obs, actions, log_probs, rewards, terms, value)
             elif hasattr(agent, 'buffer'):
-                # Generic MAPPO / other agents with buffer
+                # Generic MAPPO / other agents with buffer.
+                # Shielded-MAPPO in "intended" mode: the buffer stores the
+                # action the policy sampled, whose log-prob is in log_probs.
+                # The environment has already stepped on the shielded action.
+                buffer_actions = getattr(agent, "last_intended_actions", None) or actions
                 for agent_id in sorted(actions.keys()):
                     agent.buffer.store(
                         obs=obs[agent_id], global_state=global_state,
-                        action=actions[agent_id],
+                        action=buffer_actions[agent_id],
                         log_prob=log_probs.get(agent_id, 0.0),
                         reward=rewards[agent_id],
                         done=float(terms[agent_id]),
@@ -884,6 +917,23 @@ def train(cfg, method, seed, device, resume_from=None, mmicrl_results=None, mmic
             elif hasattr(agent, 'entropy_coeff'):
                 agent.entropy_coeff = new_ent
 
+        # MAPPO-Lag, "reference" mode: update the multiplier BEFORE the policy
+        # update, so this update uses the multiplier that this episode's cost
+        # produced (Stooke et al. 2020, Algorithm 1, lines 8-13).
+        lambda_updated_before_policy = False
+        controller_cost = None
+        if hasattr(agent, 'update_lambda') and getattr(agent, "pid_mode", "legacy") == "reference":
+            # Algorithm 2: J_C is the cost of this episode, not discounted
+            # and not smoothed, averaged over its steps.
+            if getattr(agent, "pid_signal", "dense") == "dense":
+                # the dense cost that the cost critic learns
+                controller_cost = episode_dense_cost / max(1, episode_steps)
+            else:
+                # violations per step, as in the released runs, unsmoothed
+                controller_cost = episode_cost / max(1, episode_steps)
+            agent.update_lambda(controller_cost)
+            lambda_updated_before_policy = True
+
         # PPO update at end of episode
         update_info = {}
         if hasattr(agent, 'update'):
@@ -896,7 +946,10 @@ def train(cfg, method, seed, device, resume_from=None, mmicrl_results=None, mmic
             mean_cost = episode_cost / max(1, episode_steps)
             ema_alpha = 0.05  # smoothing factor — slow update for stable dual variable
             cost_ema = (1 - ema_alpha) * cost_ema + ema_alpha * mean_cost
-            agent.update_lambda(cost_ema)
+            if not lambda_updated_before_policy:
+                # "legacy" mode (released runs): the multiplier is updated
+                # after the policy update, on the moving average.
+                agent.update_lambda(cost_ema)
 
         # Compute episode metrics
         episode_count += 1
@@ -950,6 +1003,12 @@ def train(cfg, method, seed, device, resume_from=None, mmicrl_results=None, mmic
         # M5: always log cost_ema — the Lagrangian state variable drives lambda
         # and is needed to reproduce / debug dual-variable trajectories.
         ep_metrics["cost_ema"] = float(cost_ema)
+        if controller_cost is not None:
+            # J_C passed to the PID controller before this episode's update
+            ep_metrics["controller_cost"] = float(controller_cost)
+        if blocked_rest:
+            # worker-steps of this episode that design rule 2 switched to rest
+            ep_metrics["blocked_rest_steps"] = float(episode_blocked_rest)
         # D4: persist per-agent entropy + kill-switch signal in CSV.
         ep_metrics["per_agent_entropy_mean"] = ent_mean
         ep_metrics["per_agent_entropy_min"] = ent_min

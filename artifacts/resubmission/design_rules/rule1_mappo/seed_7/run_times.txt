@@ -1,0 +1,4 @@
+part 1 start 2026-12-04T00:01:24Z threads=1 config=rule1_mappo_config.yaml code=repo_v1
+part 1 end: stopped by a restart of the computer between 00:29:15Z (last check, episode 3928 logged) and 00:29:37Z; no exit code
+part 2 start 2026-12-04T00:30:27Z threads=1 config=rule1_mappo_config.yaml code=repo_v1 resume from step 1800000
+part 2 end 2026-12-04T00:33:15Z rc=0

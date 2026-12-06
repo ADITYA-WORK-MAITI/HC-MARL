@@ -115,11 +115,13 @@ def test_shield_does_not_trigger_when_unsafe_muscle_not_required():
 
 
 def test_logprob_recomputed_for_shielded_action():
-    """When shielding fires, the returned log_prob must equal the
-    policy's actual log_prob for the rest action under the current actor.
-    Otherwise PPO ratio breaks."""
+    """Legacy "executed_rest" mode (the released EXP1 runs): when shielding
+    fires, the returned log_prob equals the policy's log_prob for the rest
+    action. The corrected "intended" mode is tested in
+    tests/test_baseline_fixes.py."""
     _seed()
     a = _make_agent()
+    a.likelihood = "executed_rest"
     n_agents = 4
     # Build observations where one agent is unsafe (shoulder near theta_max).
     obs = {f"worker_{i}": _make_obs({"shoulder": 0.10}) for i in range(n_agents)}

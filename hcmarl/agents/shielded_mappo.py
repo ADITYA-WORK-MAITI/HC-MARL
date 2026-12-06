@@ -21,18 +21,21 @@ on safety, ECBF's complexity is justified.
 
 How shielding interacts with PPO updates
 ----------------------------------------
-The shield modifies the action AFTER the policy samples it. Two design
-choices are possible:
-  A. Store the policy's INTENDED action and its log-prob, but step the
-     env on the shielded action. PPO ratio uses log_p(intended).
-  B. Store the SHIELDED action and recompute its log-prob under the
-     policy. PPO ratio uses log_p(shielded).
-We pick (B). Under (A), the buffer's (s, a, log_p) trio doesn't match
-the actual (s, a') the env saw, and PPO's importance ratio would compute
-on a fictitious action. (B) keeps everything consistent: the policy is
-trained on the shielded behaviour, with the shield treated as part of
-the effective policy. Recomputing log_p(rest) costs one forward pass
-through the actor, negligible at warehouse-env scale.
+The shield changes the action AFTER the policy samples it. The environment
+always steps on the shielded action. Two ways to build the PPO update exist:
+  "intended" (default, corrected for the IEEE Access resubmission):
+     the buffer stores the action the policy sampled and the log-probability
+     of that action. The shield then counts as part of the environment: the
+     state and the sampled action still determine the next state and reward.
+     The stored (s, a, log pi(a|s)) triple comes from the policy that
+     generated it, so the PPO importance ratio is correct.
+  "executed_rest" (legacy, the released EXP1 runs):
+     the buffer stores `rest` and log pi(rest|s) whenever the shield acts.
+     This likelihood is wrong. Rest is executed when the policy samples rest
+     OR any blocked task, so the true probability of the executed action is
+     pi(rest|s) plus the probability of every blocked task. The legacy mode
+     is kept only so that the released runs can be reproduced.
+Select the mode with `shield.likelihood` in the config file.
 
 Observation schema (depended on, must stay in sync with pettingzoo_wrapper)
 --------------------------------------------------------------------------
@@ -69,6 +72,7 @@ class ShieldedMAPPO(MAPPO):
                  rest_task_name: str = "rest",
                  safety_margin: float = 0.05,
                  demand_threshold: float = 0.0,
+                 likelihood: str = "intended",
                  **mappo_kwargs):
         super().__init__(obs_dim=obs_dim, global_obs_dim=global_obs_dim,
                          n_actions=n_actions, n_agents=n_agents,
@@ -90,6 +94,12 @@ class ShieldedMAPPO(MAPPO):
                 f"shielded-MAPPO needs a refuse-target action"
             )
         self.rest_action_idx = self.task_names.index(rest_task_name)
+        if likelihood not in ("intended", "executed_rest"):
+            raise ValueError(f"shield likelihood must be 'intended' or 'executed_rest', got {likelihood!r}")
+        self.likelihood = likelihood
+        # Actions the policy sampled at the last get_actions call. train.py
+        # stores these in the buffer in "intended" mode. None in legacy mode.
+        self.last_intended_actions = None
 
         # Shield diagnostics (cumulative across an update window; cleared
         # by the caller via reset_shield_stats).
@@ -152,8 +162,7 @@ class ShieldedMAPPO(MAPPO):
 
     def _logprob_under_policy(self, obs_t: torch.Tensor, action: int) -> float:
         """Recompute log pi(action | obs) without grad. Needed when the
-        shield substitutes an action -- the buffer must store log_prob
-        consistent with the action that was executed (Option B)."""
+        shield substitutes an action in the legacy "executed_rest" mode."""
         with torch.no_grad():
             logits = self.actor(obs_t)
             dist = torch.distributions.Categorical(logits=logits)
@@ -165,7 +174,14 @@ class ShieldedMAPPO(MAPPO):
     # ------------------------------------------------------------------
 
     def get_actions(self, observations: Dict[str, np.ndarray], global_state: np.ndarray):
+        """Return (executed actions, log-probs for the buffer, value).
+
+        The returned actions are the ones the environment must step on. In
+        "intended" mode the log-probs belong to the sampled actions, which
+        are kept in `self.last_intended_actions` for the buffer.
+        """
         actions, log_probs, values = super().get_actions(observations, global_state)
+        intended_actions = dict(actions)
 
         any_shielded = False
         sorted_agents = sorted(observations.keys())
@@ -174,13 +190,14 @@ class ShieldedMAPPO(MAPPO):
             intended = actions[agent_id]
             if self._should_shield(obs, intended):
                 any_shielded = True
-                obs_t = torch.from_numpy(obs).float().unsqueeze(0).to(self.device)
                 actions[agent_id] = self.rest_action_idx
-                # Option B: store log_prob of the SHIELDED action so PPO
-                # ratio is internally consistent.
-                log_probs[agent_id] = self._logprob_under_policy(
-                    obs_t, self.rest_action_idx
-                )
+                if self.likelihood == "executed_rest":
+                    # Legacy: store log pi(rest|s) for the executed action.
+                    obs_t = torch.from_numpy(obs).float().unsqueeze(0).to(self.device)
+                    log_probs[agent_id] = self._logprob_under_policy(
+                        obs_t, self.rest_action_idx
+                    )
+        self.last_intended_actions = intended_actions if self.likelihood == "intended" else None
         self._n_total_calls += 1
         if any_shielded:
             self._n_shielded_calls += 1

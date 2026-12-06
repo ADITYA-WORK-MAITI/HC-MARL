@@ -1,0 +1,2 @@
+start 2026-12-03T14:36:03Z threads=1 config=shielded_mappo_config.yaml
+end 2026-12-03T15:12:38Z rc=0

@@ -19,9 +19,22 @@ class WarehousePettingZoo:
                  action_mode="discrete", disagreement_type="divergent",
                  muscle_params_override=None,
                  ecbf_alpha1=0.05, ecbf_alpha2=0.05, ecbf_alpha3=0.1,
-                 n_types=0, worker_type_assignments=None):
+                 n_types=0, worker_type_assignments=None,
+                 reward_load="nominal", blocked_rest=False):
         """
         Args:
+            reward_load: load term of the reward in the discrete mode.
+                "nominal" (default, the released behaviour): U is the sum
+                of the target loads of the executed task.
+                "delivered" (design rule 1 of the paper): U is the delivered
+                activation of the step, sum over muscles of
+                min(M_A after the step, target load). It is 0 at rest.
+            blocked_rest: False (default, the released behaviour) or True
+                (design rule 2 of the paper). If True, a worker whose task
+                has a positive nominal drive on some muscle that the safety
+                filter sets to zero rests for that step. The step then uses
+                the rest recovery rate and the reward of rest. The rule can
+                act only with ecbf_mode="on".
             action_mode: "discrete" (default) — agent selects a task index.
                 "continuous" — agent outputs C_nom per muscle (Remark 7.2).
                 In continuous mode, task assignment comes from the NSWF
@@ -37,6 +50,12 @@ class WarehousePettingZoo:
             raise ValueError(f"ecbf_mode must be 'on' or 'off', got '{ecbf_mode}'")
         if action_mode not in ("discrete", "continuous"):
             raise ValueError(f"action_mode must be 'discrete' or 'continuous', got '{action_mode}'")
+        if reward_load not in ("nominal", "delivered"):
+            raise ValueError(f"reward_load must be 'nominal' or 'delivered', got '{reward_load}'")
+        if action_mode == "continuous" and (reward_load != "nominal" or blocked_rest):
+            raise ValueError("reward_load='delivered' and blocked_rest=True are defined for the discrete mode only")
+        self.reward_load = reward_load
+        self.blocked_rest = bool(blocked_rest)
         self.ecbf_mode = ecbf_mode
         self.action_mode = action_mode
         self.disagreement_type = disagreement_type
@@ -210,6 +229,51 @@ class WarehousePettingZoo:
         obs.append(self.current_step / self.max_steps)
         return np.array(obs, dtype=np.float32)
 
+    def _drive_blocked(self, worker_idx, task_name):
+        """Design rule 2: True if the safety filter sets the drive of some
+        muscle to zero although the task asks for a positive drive there.
+
+        Uses the state before the step and the same arithmetic as
+        _integrate. Always False with ecbf_mode="off" and for rest.
+        """
+        if self.ecbf_mode != "on":
+            return False
+        demands = self.task_mgr.get_demand_vector(task_name)
+        kp = 1.0
+        ecbf_row = self._ecbf_cache[worker_idx]
+        for mi, m in enumerate(self.muscle_names):
+            TL = demands[mi]
+            if not TL > 0:
+                continue
+            s = self.states[worker_idx][m]
+            MA, MF = s["MA"], s["MF"]
+            C_nominal = kp * max(TL - MA, 0.0)
+            if not C_nominal > 1e-9:
+                continue
+            R_eff = self.muscle_params[m]["R"]  # work rate, because TL > 0
+            eF, a1, a2, a3, tm = ecbf_row[mi]
+            state_terms = eF**2 * MA + R_eff * eF * MA - R_eff**2 * MF
+            a1_term = a1 * (-eF * MA + R_eff * MF)
+            psi1_val = (-eF * MA + R_eff * MF) + a1 * (tm - MF)
+            ub_ecbf = (state_terms + a1_term + a2 * psi1_val) / eF
+            ub_cbf = R_eff * MF + a3 * (1.0 - MA - MF)
+            C = max(0.0, min(C_nominal, ub_ecbf, ub_cbf))
+            if C <= 0.0:
+                return True
+        return False
+
+    def _delivered_activation(self, worker_idx, task_name):
+        """Design rule 1: sum over muscles of min(M_A, target load), with M_A
+        taken after the step. It is 0 at rest, where all target loads are 0.
+        The sum is written as in the replay script of the paper, so that the
+        two give the same number."""
+        if task_name == "rest":
+            return 0.0
+        demands = self.task_mgr.get_demand_vector(task_name)
+        st = self.states[worker_idx]
+        return sum(min(st[m]["MA"], float(demands[mi]))
+                   for mi, m in enumerate(self.muscle_names))
+
     def _integrate(self, worker_idx, task_name):
         """Integrate 3CC-r ODEs for one worker, one timestep.
 
@@ -376,10 +440,20 @@ class WarehousePettingZoo:
             else:
                 # Discrete: actions[agent] is task index
                 task_name = self.task_names[actions[agent]]
+                intended_task = task_name
+                if self.blocked_rest and task_name != "rest" and self._drive_blocked(idx, task_name):
+                    # Design rule 2: the filter blocks a muscle, so the worker
+                    # rests for this step. The agent keeps its chosen action;
+                    # the rule is part of the environment.
+                    task_name = "rest"
                 ecbf_interventions, ecbf_clip_total, barrier_violations = self._integrate(idx, task_name)
 
             fatigue = {m: self.states[idx][m]["MF"] for m in self.muscle_names}
-            prod = self.task_mgr.task_intensity(task_name)
+            if self.reward_load == "delivered":
+                # Design rule 1: pay for the delivered activation of the step.
+                prod = self._delivered_activation(idx, task_name)
+            else:
+                prod = self.task_mgr.task_intensity(task_name)
             worker_theta = self.theta_max_per_worker[idx]
             rewards[agent] = nswf_reward(prod, fatigue, worker_theta, kappa=self.kappa,
                                          disagreement_type=self.disagreement_type)
@@ -392,6 +466,11 @@ class WarehousePettingZoo:
                 "ecbf_clip_total": ecbf_clip_total,
                 "barrier_violations": barrier_violations,  # S-4: discrete-time barrier check
             }
+            if self.action_mode != "continuous" and (self.blocked_rest or self.reward_load != "nominal"):
+                # Extra keys only under a design rule, so the default info
+                # dict stays as released. "task" above is the executed task.
+                infos[agent]["intended_task"] = intended_task
+                infos[agent]["blocked_rest"] = int(intended_task != task_name)
         self.current_step += 1
         done = self.current_step >= self.max_steps
         obs = {a: self._get_obs(int(a.split("_")[1])) for a in self.agents}

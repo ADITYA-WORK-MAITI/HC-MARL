@@ -1,0 +1,2 @@
+start 2026-12-03T14:37:17Z threads=1 config=mappo_lag_config.yaml
+end 2026-12-03T15:21:10Z rc=0

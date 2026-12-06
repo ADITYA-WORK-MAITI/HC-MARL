@@ -1,0 +1,1 @@
+python 3.13.18 numpy 2.5.3 torch 2.15.0+cpu device cpu x86_64

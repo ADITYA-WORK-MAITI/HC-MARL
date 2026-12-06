@@ -1,0 +1,2 @@
+start 2026-12-03T01:47:32Z threads=1 config=mappo_config.yaml
+end 2026-12-03T02:12:44Z rc=0

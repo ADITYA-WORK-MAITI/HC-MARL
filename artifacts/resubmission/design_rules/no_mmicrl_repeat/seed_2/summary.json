@@ -1,0 +1,12 @@
+{
+  "method": "hcmarl",
+  "seed": 2,
+  "total_episodes": 4167,
+  "total_steps": 2000160,
+  "best_reward": -1279.290251958669,
+  "wall_time_seconds": 2022.0496490001678,
+  "wall_time_hours": 0.5616804580556022,
+  "budget_tripped": false,
+  "budget_cap": 0.0,
+  "spent_estimate": null
+}

@@ -52,3 +52,7 @@ data/wsd4fedsrm/
 # Secrets
 .env
 *.key
+
+# Final checkpoints and run states of the reported runs (released with the paper)
+!artifacts/**/checkpoint_final.pt
+!artifacts/**/run_state.pt

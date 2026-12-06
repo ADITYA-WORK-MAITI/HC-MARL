@@ -1,0 +1,2 @@
+python 3.13.18 numpy 2.5.3 torch 2.15.0+cpu device cpu x86_64 torch_threads 1 OMP_NUM_THREADS=1
+code: commit 006b909 + baseline_fixes_v3.patch + ippo_fix_v1.patch

@@ -69,3 +69,7 @@ ecbf:
 shield:
   safety_margin: 0.05      # 5pp absolute below theta_max triggers refusal
   demand_threshold: 0.0    # any strictly-positive demand counts as exercised
+  # PPO likelihood under the shield (see hcmarl/agents/shielded_mappo.py):
+  #   intended      = store the sampled action and its log-prob (corrected)
+  #   executed_rest = store rest and log pi(rest|s) (released EXP1 runs)
+  likelihood: intended

@@ -52,7 +52,8 @@ class HCMARLLogger:
     ])
 
     def __init__(self, log_dir="logs", use_wandb=False, wandb_project="hcmarl",
-                 wandb_entity=None, run_name=None, config=None):
+                 wandb_entity=None, run_name=None, config=None,
+                 extra_columns=None):
         self.log_dir = log_dir
         self.use_wandb = use_wandb
         self.step_count = 0
@@ -61,6 +62,11 @@ class HCMARLLogger:
         os.makedirs(log_dir, exist_ok=True)
         self.csv_path = os.path.join(log_dir, "training_log.csv")
         self._csv_columns = list(self.CSV_COLUMNS)
+        # Optional run-specific columns, appended after the fixed set so that
+        # runs without them keep the released header unchanged.
+        for col in (extra_columns or []):
+            if col not in self._csv_columns:
+                self._csv_columns.append(col)
 
         # S-37: detect existing CSV and resume (append) instead of overwriting
         if os.path.exists(self.csv_path) and os.path.getsize(self.csv_path) > 0:

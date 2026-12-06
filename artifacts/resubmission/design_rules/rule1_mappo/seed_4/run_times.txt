@@ -1,0 +1,2 @@
+start 2026-12-03T23:28:15Z threads=1 config=rule1_mappo_config.yaml code=repo_v1
+end 2026-12-03T23:59:40Z rc=0

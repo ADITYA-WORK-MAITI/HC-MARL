@@ -1,0 +1,13 @@
+group	name	seed	method	config	checkpoint	run_state
+resub2	ippo_corrected	0	ippo	<repo with both patches>/config/ippo_config.yaml	<run folders>/ippo_corrected_seed_0/checkpoint_final.pt	<run folders>/ippo_corrected_seed_0/run_state.pt
+resub2	ippo_corrected	1	ippo	<repo with both patches>/config/ippo_config.yaml	<run folders>/ippo_corrected_seed_1/checkpoint_final.pt	<run folders>/ippo_corrected_seed_1/run_state.pt
+resub2	ippo_corrected	2	ippo	<repo with both patches>/config/ippo_config.yaml	<run folders>/ippo_corrected_seed_2/checkpoint_final.pt	<run folders>/ippo_corrected_seed_2/run_state.pt
+resub2	ippo_corrected	3	ippo	<repo with both patches>/config/ippo_config.yaml	<run folders>/ippo_corrected_seed_3/checkpoint_final.pt	<run folders>/ippo_corrected_seed_3/run_state.pt
+resub2	ippo_corrected	4	ippo	<repo with both patches>/config/ippo_config.yaml	<run folders>/ippo_corrected_seed_4/checkpoint_final.pt	<run folders>/ippo_corrected_seed_4/run_state.pt
+resub2	ippo_corrected	5	ippo	<repo with both patches>/config/ippo_config.yaml	<run folders>/ippo_corrected_seed_5/checkpoint_final.pt	<run folders>/ippo_corrected_seed_5/run_state.pt
+resub2	ippo_corrected	6	ippo	<repo with both patches>/config/ippo_config.yaml	<run folders>/ippo_corrected_seed_6/checkpoint_final.pt	<run folders>/ippo_corrected_seed_6/run_state.pt
+resub2	ippo_corrected	7	ippo	<repo with both patches>/config/ippo_config.yaml	<run folders>/ippo_corrected_seed_7/checkpoint_final.pt	<run folders>/ippo_corrected_seed_7/run_state.pt
+resub2	ippo_corrected	8	ippo	<repo with both patches>/config/ippo_config.yaml	<run folders>/ippo_corrected_seed_8/checkpoint_final.pt	<run folders>/ippo_corrected_seed_8/run_state.pt
+resub2	ippo_corrected	9	ippo	<repo with both patches>/config/ippo_config.yaml	<run folders>/ippo_corrected_seed_9/checkpoint_final.pt	<run folders>/ippo_corrected_seed_9/run_state.pt
+resub2	shielded_mappo_corrected_seed0_one_thread	0	shielded_mappo	<repo with both patches>/config/shielded_mappo_config.yaml	<run folders>/shielded_mappo_t1_seed_0/checkpoint_final.pt	<run folders>/shielded_mappo_t1_seed_0/run_state.pt
+resub2	mappo_lag_corrected_seed0_one_thread	0	mappo_lag	<repo with both patches>/config/mappo_lag_config.yaml	<run folders>/mappo_lag_t1_seed_0/checkpoint_final.pt	<run folders>/mappo_lag_t1_seed_0/run_state.pt

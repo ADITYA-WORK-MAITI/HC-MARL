@@ -61,6 +61,13 @@ algorithm:
   cost_limit: 0.1
   lambda_lr: 0.005
   lambda_init: 0.5
+  # PID update of the multiplier (see hcmarl/agents/mappo_lag.py):
+  #   reference = Algorithm 2 of Stooke et al. (2020) on the dense episode
+  #               cost, with the 1/(1+lambda) rescaling (corrected)
+  #   legacy    = update of the released EXP1 runs
+  pid_mode: reference
+  # Cost signal of the controller in reference mode: dense | violations
+  pid_signal: dense
 
 # Baseline: ECBF safety filter MUST be disabled.
 # train.py defaults ecbf_mode="on" unless this key is explicitly false.

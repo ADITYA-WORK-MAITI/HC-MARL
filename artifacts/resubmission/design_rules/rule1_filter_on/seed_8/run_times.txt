@@ -1,0 +1,2 @@
+start 2026-12-03T21:44:27Z threads=1 config=rule1_filter_on_config.yaml code=repo_v1
+end 2026-12-03T22:22:41Z rc=0

@@ -132,36 +132,76 @@ def run_3ccr_selftest():
 # 2. ECBF QP filter self-test
 # ============================================================================
 def run_ecbf_selftest():
-    print("\n[2/9] ECBF QP safety filter self-test (hcmarl/ecbf_filter.py)")
-    from hcmarl.three_cc_r import SHOULDER
+    """Filter self-test on a grid of shoulder states (MF 0..0.85, MA 0..0.6, TL = 0.55).
+
+    Fixed for the resubmission. The first version called filter_analytical with
+    argument names that the method does not accept (C_nom=..., and state= as a
+    tuple). Every call raised TypeError, the error was caught, and the step still
+    returned True, so no state was tested.
+
+    For each valid grid state, the test checks that:
+      1. filter_analytical returns max(0, min(C_nom, b_ECBF, b_CBF)) with the
+         bounds of Eqs. 19 and 23, and 0 <= C <= C_nom;
+      2. when both bounds are nonnegative, the filtered drive meets the ECBF
+         condition (psi1_dot + alpha2 * psi1 >= 0) and the resting-floor condition;
+      3. when a bound is negative, the filter sets C = 0 (the fallback); the
+         ECBF condition is then violated, and the test records it;
+      4. the QP version of the filter (OSQP, with slack) gives the same drive.
+    Grid points with MA + MF > 1 are not valid states, so they are skipped.
+    The step returns False if any check fails.
+    """
+    print("\n[2/9] ECBF safety filter self-test (hcmarl/ecbf_filter.py)")
+    from hcmarl.three_cc_r import SHOULDER, ThreeCCrState
     from hcmarl.ecbf_filter import ECBFFilter, ECBFParams, SLACK_PENALTY
     params = ECBFParams(theta_max=0.70, alpha1=0.05, alpha2=0.05, alpha3=0.1)
     filt = ECBFFilter(muscle=SHOULDER, ecbf_params=params)
-    rows = []
+    a1, a2, a3 = params.alpha1, params.alpha2, params.alpha3
+    TL = 0.55
+    R_eff = SHOULDER.R   # TL > 0, so the working recovery rate applies
+    TOL = 1e-12          # floating-point tolerance for the barrier conditions
+    QP_TOL = 2e-3        # OSQP stopping tolerance: on this grid its drive differs from the
+                         # exact projection by up to 1.4e-3 (an interior-point solver: < 1e-4)
+    rows, failures, n_grid = [], [], 0
     for MF in np.linspace(0.0, 0.85, 18):
         for MA in np.linspace(0.0, 0.6, 7):
-            MR = max(0.0, 1.0 - MA - MF)
-            if MR < 0:
+            n_grid += 1
+            MF, MA = float(MF), float(MA)
+            if MA + MF > 1.0 + 1e-12:
                 continue
-            TL = 0.55
+            MR = max(0.0, 1.0 - MA - MF)
+            state = ThreeCCrState(MR=MR, MA=MA, MF=MF)
             C_nom = max(TL - MA, 0.0)
-            try:
-                C_safe, diag = filt.filter_analytical(
-                    C_nom=C_nom, state=(MR, MA, MF),
-                )
-                rows.append({
-                    "MR": round(MR,4), "MA": round(MA,4), "MF": round(MF,4),
-                    "C_nominal": round(C_nom,4), "C_safe": round(C_safe,4),
-                    "intervention": round(C_nom - C_safe,4),
-                    "infeasible": bool(getattr(diag, "infeasible", False)),
-                })
-            except Exception as e:
-                rows.append({
-                    "MR": round(MR,4), "MA": round(MA,4), "MF": round(MF,4),
-                    "C_nominal": round(C_nom,4), "C_safe": float('nan'),
-                    "intervention": float('nan'), "infeasible": True,
-                })
+            C_safe, _ = filt.filter_analytical(state, C_nominal=C_nom, target_load=TL)
+            b_ecbf = filt.ecbf_upper_bound(MA, MF, R_eff)
+            b_cbf = filt.cbf_upper_bound(MA, MF, R_eff)
+            psi1 = filt.psi_1(MA, MF, R_eff)
+            ecbf_cond = (filt.h_ddot(MA, MF, C_safe, R_eff)
+                         + a1 * filt.h_dot(MA, MF, R_eff) + a2 * psi1)
+            cbf_cond = filt.h2_dot(MF, C_safe, R_eff) + a3 * MR
+            C_qp, _ = filt.filter(state, C_nominal=C_nom, target_load=TL)
+            infeasible = (b_ecbf < 0.0) or (b_cbf < 0.0)
+            checks = {
+                "projection": C_safe == max(0.0, min(C_nom, b_ecbf, b_cbf)),
+                "range": 0.0 <= C_safe <= C_nom,
+                "conditions_when_feasible": infeasible or (ecbf_cond >= -TOL and cbf_cond >= -TOL),
+                "zero_drive_when_infeasible": (not infeasible) or C_safe == 0.0,
+                "qp_agrees": abs(C_qp - C_safe) <= QP_TOL,
+            }
+            failures += [(name, MR, MA, MF) for name, ok in checks.items() if not ok]
+            rows.append({
+                "MR": round(MR, 4), "MA": round(MA, 4), "MF": round(MF, 4),
+                "C_nominal": round(C_nom, 6), "b_ECBF": round(b_ecbf, 6), "b_CBF": round(b_cbf, 6),
+                "C_safe": round(C_safe, 6), "C_qp": round(C_qp, 6),
+                "intervention": round(C_nom - C_safe, 6),
+                "bound_negative": infeasible,
+                "ecbf_condition": float(f"{ecbf_cond:.6g}"), "cbf_condition": float(f"{cbf_cond:.6g}"),
+                "checks_passed": all(checks.values()),
+            })
+    n = len(rows)
     n_intervened = sum(1 for r in rows if r["intervention"] > 1e-6)
+    n_infeasible = sum(1 for r in rows if r["bound_negative"])
+    n_violated = sum(1 for r in rows if r["ecbf_condition"] < -TOL)
+    max_qp_gap = max(abs(r["C_qp"] - r["C_safe"]) for r in rows)
     lines = [
         f"Module: hcmarl/ecbf_filter.py",
         f"Source: Nguyen & Sreenath (2016) ECBF; Ames et al. (2019) QP-CBF",
@@ -174,17 +214,26 @@ def run_ecbf_selftest():
         f"(must be <= theta_max)",
         f"",
         f"State sweep (MF in 0..0.85, MA in 0..0.6, TL=0.55):",
-        f"  tested states: {len(rows)}",
-        f"  interventions (C_nom > C_safe): {n_intervened}",
-        f"  intervention rate: {n_intervened/len(rows):.1%}",
-        f"",
-        f"Interpretation: ECBF activates more aggressively as MF approaches theta_max.",
-        f"See .csv for per-state (C_nominal, C_safe, intervention) triplets.",
+        f"  grid points: {n_grid}; skipped because MA + MF > 1: {n_grid - n}; tested states: {n}",
+        f"  interventions (C_nom > C_safe): {n_intervened} ({n_intervened / n:.1%})",
+        f"  states with a negative bound (drive set to zero): {n_infeasible}",
+        f"  states where the ECBF condition is violated at the filtered drive: {n_violated}",
+        f"  largest |C_qp - C_safe|: {max_qp_gap:.2e}",
+        f"  failed checks: {len(failures)}",
     ]
-    write_summary("ecbf_filter.py", "ECBF QP filter state-sweep self-test", lines)
+    lines += [f"    FAILED {name} at MR={mr:.4f} MA={ma:.4f} MF={mf:.4f}" for name, mr, ma, mf in failures[:20]]
+    lines += [
+        f"",
+        f"Where both bounds are nonnegative, the filtered drive meets both barrier conditions.",
+        f"Where the ECBF bound is negative, no nonnegative drive meets the ECBF condition;",
+        f"the filter then sets the drive to zero, and the condition is violated.",
+        f"See .csv for the values at each state.",
+    ]
+    write_summary("ecbf_filter.py", "ECBF filter state-sweep self-test", lines)
     write_csv("ecbf_filter.py", rows,
-              ["MR","MA","MF","C_nominal","C_safe","intervention","infeasible"])
-    return True
+              ["MR", "MA", "MF", "C_nominal", "b_ECBF", "b_CBF", "C_safe", "C_qp", "intervention",
+               "bound_negative", "ecbf_condition", "cbf_condition", "checks_passed"])
+    return len(failures) == 0
 
 
 # ============================================================================

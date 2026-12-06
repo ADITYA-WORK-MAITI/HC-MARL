@@ -1,0 +1,12 @@
+{
+  "method": "shielded_mappo",
+  "seed": 1,
+  "total_episodes": 4167,
+  "total_steps": 2000160,
+  "best_reward": -6745.3092430876495,
+  "wall_time_seconds": 2016.4525163173676,
+  "wall_time_hours": 0.5601256989770466,
+  "budget_tripped": false,
+  "budget_cap": 0.0,
+  "spent_estimate": null
+}
